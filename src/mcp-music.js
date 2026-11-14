@@ -173,6 +173,39 @@ async function sendTextFallback(key, text) {
   return onebot(action, { ...target, message: [{ type: 'text', data: { text } }] })
 }
 
+// —— 最稳的分享方式：封面图 + 文字（旧版 QQ 也能正常显示）——
+const MEDIA_DIR = process.env.MUSIC_MEDIA || '/app/data/media'
+
+async function downloadCover(song) {
+  const url = String(song.cover || '').replace(/^http:\/\//i, 'https://')
+  if (!url) return null
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(20000) })
+    if (!res.ok) return null
+    const buf = Buffer.from(await res.arrayBuffer())
+    if (buf.length < 2000) return null
+    fs.mkdirSync(MEDIA_DIR, { recursive: true })
+    const file = `${MEDIA_DIR}/music-${Date.now()}.jpg`
+    fs.writeFileSync(file, buf)
+    return file
+  } catch {
+    return null
+  }
+}
+
+async function sendCoverWithText(key, song) {
+  const { kind, id } = parseKey(key)
+  const action = kind === 'group' ? 'send_group_msg' : 'send_private_msg'
+  const target = kind === 'group' ? { group_id: id } : { user_id: id }
+  const file = await downloadCover(song)
+  const text = `🎵 ${song.name} — ${song.artists}\n${song.album ? '《' + song.album + '》\n' : ''}${song.url}`
+  const message = []
+  if (file) message.push({ type: 'image', data: { file } })
+  message.push({ type: 'text', data: { text } })
+  const r = await onebot(action, { ...target, message })
+  return { ...r, usedImage: Boolean(file) }
+}
+
 const server = new McpServer({ name: 'music-share', version: '1.0.0' })
 
 server.tool(
@@ -197,61 +230,43 @@ server.tool(
 
 server.tool(
   'qq_share_music',
-  '在 QQ 里分享一首歌（发网易云音乐卡片，对方可以直接点开听）。用户说“放首歌/分享首歌/来一首XX”时用。会自动搜第一首匹配结果。',
+  '在 QQ 里分享一首歌。默认发「封面图 + 歌名/歌手/链接」（旧版 QQ 也能正常显示）；传 card=true 才尝试发音乐卡片（部分老客户端显示不出来）。用户说“放首歌/分享首歌/来一首XX”时用。',
   {
     key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
     query: z.string().describe('歌名，或“歌名 歌手”'),
+    card: z.boolean().optional().describe('尝试发音乐卡片（默认 false，走封面图+文字）'),
   },
-  async ({ key, query }) => {
+  async ({ key, query, card }) => {
     try {
       const songs = await searchMusic(query, 3)
       if (!songs.length) {
         return { content: [{ type: 'text', text: `没搜到「${query}」，换个关键词再试。` }], isError: true }
       }
       const song = songs[0]
-      try {
-        // 优先发旧版音乐卡片（旧客户端也能正常显示）
-        let r
-        let mode = 'legacy-card'
+
+      if (card) {
         try {
-          r = await sendMusic(key, song)
-        } catch (e1) {
-          // 旧卡片失败 → 退回 SnowLuma 的 music 段（新版客户端可显示）
-          try {
-            r = await sendMusicSegment(key, song)
-            mode = 'music-segment'
-          } catch (e2) {
-            throw new Error(`卡片失败: ${e1?.message ?? e1} / 段失败: ${e2?.message ?? e2}`)
+          const r = await sendMusic(key, song)
+          return {
+            content: [{
+              type: 'text',
+              text: JSON.stringify({ ok: true, sent: 'legacy-card', song, messageId: r?.data?.message_id ?? null }, null, 2),
+            }],
           }
-        }
-        return {
-          content: [{
-            type: 'text',
-            text: JSON.stringify({
-              ok: true,
-              sent: mode,
-              song,
-              messageId: r?.data?.message_id ?? null,
-              note: '已发出音乐卡片；只有 messageId 非空才算真发出去',
-            }, null, 2),
-          }],
-        }
-      } catch (cardErr) {
-        // 卡片发不出去时退化成文字链接
-        const text = `分享一首歌：${song.name} — ${song.artists}《${song.album}》\n${song.url}`
-        const r2 = await sendTextFallback(key, text)
-        return {
-          content: [{
-            type: 'text',
-            text: JSON.stringify({
-              ok: true,
-              sent: 'text-fallback',
-              song,
-              cardError: String(cardErr?.message ?? cardErr),
-              messageId: r2?.data?.message_id ?? null,
-            }, null, 2),
-          }],
-        }
+        } catch { /* 落到封面图方案 */ }
+      }
+
+      const r = await sendCoverWithText(key, song)
+      return {
+        content: [{
+          type: 'text',
+          text: JSON.stringify({
+            ok: true,
+            sent: r.usedImage ? 'cover+text' : 'text',
+            song,
+            messageId: r?.data?.message_id ?? null,
+          }, null, 2),
+        }],
       }
     } catch (e) {
       return { content: [{ type: 'text', text: `分享失败：${e?.message ?? e}` }], isError: true }
@@ -326,34 +341,19 @@ server.tool(
         }
       }
 
-      try {
-        let r
-        let mode = 'legacy-card'
-        try {
-          r = await sendMusic(key, pick)
-        } catch (e1) {
-          try {
-            r = await sendMusicSegment(key, pick)
-            mode = 'music-segment'
-          } catch (e2) {
-            throw new Error(`卡片失败: ${e1?.message ?? e1} / 段失败: ${e2?.message ?? e2}`)
-          }
-        }
-        return {
-          content: [{
-            type: 'text',
-            text: JSON.stringify({ ok: true, sent: mode, role, mood: mood || null, song: pick, messageId: r?.data?.message_id ?? null }, null, 2),
-          }],
-        }
-      } catch (cardErr) {
-        const text = `分享一首我喜欢的：${pick.name} — ${pick.artists}《${pick.album}》\n${pick.url}`
-        const r2 = await sendTextFallback(key, text)
-        return {
-          content: [{
-            type: 'text',
-            text: JSON.stringify({ ok: true, sent: 'text-fallback', cardError: String(cardErr?.message ?? cardErr), song: pick, messageId: r2?.data?.message_id ?? null }, null, 2),
-          }],
-        }
+      const r = await sendCoverWithText(key, pick)
+      return {
+        content: [{
+          type: 'text',
+          text: JSON.stringify({
+            ok: true,
+            sent: r.usedImage ? 'cover+text' : 'text',
+            role,
+            mood: mood || null,
+            song: pick,
+            messageId: r?.data?.message_id ?? null,
+          }, null, 2),
+        }],
       }
     } catch (e) {
       return { content: [{ type: 'text', text: `分享失败：${e?.message ?? e}` }], isError: true }
