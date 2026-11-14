@@ -4,6 +4,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod'
 import fs from 'node:fs'
+import crypto from 'node:crypto'
 
 const ONEBOT = (process.env.SNOWLUMA_HTTP_URL || 'http://127.0.0.1:3000').replace(/\/+$/, '')
 const BRIDGE_CONFIG = process.env.BRIDGE_CONFIG || '/root/workspace/qq-bridge/config.json'
@@ -63,6 +64,7 @@ async function searchMusic(query, limit = 5) {
     artists: (s.ar || []).map((a) => a.name).join(' / '),
     album: s.al?.name || '',
     durationSec: Math.round((s.dt || 0) / 1000),
+    cover: s.al?.picUrl || '',
     url: `https://music.163.com/song?id=${s.id}`,
   }))
   return rankSongs(songs, query)
@@ -113,11 +115,54 @@ function parseKey(key) {
   return { kind: m[1], id: Number(m[2]) }
 }
 
+// 旧版「音乐分享」卡片（com.tencent.music.lua）。
+// 新版 structmsg 卡片在旧版 QQ 上会显示「发送端版本过低，无法展示内容」，所以直接构造旧格式。
+function legacyMusicCard(song) {
+  const now = Math.floor(Date.now() / 1000)
+  const token = crypto.randomBytes(16).toString('hex')
+  const uin = Number(process.env.SELF_QQ || 3831145470)
+  const payload = {
+    app: 'com.tencent.music.lua',
+    bizsrc: 'qqconnect.sdkshare_music',
+    view: 'music',
+    ver: '0.0.0.1',
+    prompt: `[分享]${song.name}`,
+    config: { ctime: now, forward: 1, token, type: 'normal' },
+    extra: { app_type: 1, appid: 100495085, uin },
+    meta: {
+      music: {
+        app_type: 1,
+        appid: 100495085,
+        ctime: now,
+        title: song.name,
+        desc: song.artists,
+        jumpUrl: song.url,
+        musicUrl: song.musicUrl || '',
+        preview: String(song.cover || '').replace(/^http:\/\//i, 'https://'),
+        tag: '网易云音乐',
+        tagIcon: 'https://i.gtimg.cn/open/app_icon/00/49/50/85/100495085_100_m.png',
+        uin,
+      },
+    },
+  }
+  return JSON.stringify(payload)
+}
+
 async function sendMusic(key, song) {
   const { kind, id } = parseKey(key)
   const action = kind === 'group' ? 'send_group_msg' : 'send_private_msg'
   const target = kind === 'group' ? { group_id: id } : { user_id: id }
-  // QQ 音乐卡片（163 类型，id 为网易云歌曲 ID）
+  return onebot(action, {
+    ...target,
+    message: [{ type: 'json', data: { data: legacyMusicCard(song) } }],
+  })
+}
+
+// 旧接口：让 SnowLuma 自己拼卡片（新版客户端可用，旧版会显示"版本过低"）
+async function sendMusicSegment(key, song) {
+  const { kind, id } = parseKey(key)
+  const action = kind === 'group' ? 'send_group_msg' : 'send_private_msg'
+  const target = kind === 'group' ? { group_id: id } : { user_id: id }
   return onebot(action, { ...target, message: [{ type: 'music', data: { type: '163', id: song.id } }] })
 }
 
@@ -165,13 +210,26 @@ server.tool(
       }
       const song = songs[0]
       try {
-        const r = await sendMusic(key, song)
+        // 优先发旧版音乐卡片（旧客户端也能正常显示）
+        let r
+        let mode = 'legacy-card'
+        try {
+          r = await sendMusic(key, song)
+        } catch (e1) {
+          // 旧卡片失败 → 退回 SnowLuma 的 music 段（新版客户端可显示）
+          try {
+            r = await sendMusicSegment(key, song)
+            mode = 'music-segment'
+          } catch (e2) {
+            throw new Error(`卡片失败: ${e1?.message ?? e1} / 段失败: ${e2?.message ?? e2}`)
+          }
+        }
         return {
           content: [{
             type: 'text',
             text: JSON.stringify({
               ok: true,
-              sent: 'music-card',
+              sent: mode,
               song,
               messageId: r?.data?.message_id ?? null,
               note: '已发出音乐卡片；只有 messageId 非空才算真发出去',
@@ -269,11 +327,22 @@ server.tool(
       }
 
       try {
-        const r = await sendMusic(key, pick)
+        let r
+        let mode = 'legacy-card'
+        try {
+          r = await sendMusic(key, pick)
+        } catch (e1) {
+          try {
+            r = await sendMusicSegment(key, pick)
+            mode = 'music-segment'
+          } catch (e2) {
+            throw new Error(`卡片失败: ${e1?.message ?? e1} / 段失败: ${e2?.message ?? e2}`)
+          }
+        }
         return {
           content: [{
             type: 'text',
-            text: JSON.stringify({ ok: true, sent: 'music-card', role, mood: mood || null, song: pick, messageId: r?.data?.message_id ?? null }, null, 2),
+            text: JSON.stringify({ ok: true, sent: mode, role, mood: mood || null, song: pick, messageId: r?.data?.message_id ?? null }, null, 2),
           }],
         }
       } catch (cardErr) {

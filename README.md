@@ -150,3 +150,13 @@ systemctl restart dsh-web
 ## License
 
 MIT
+
+## 兼容性说明（重要）
+
+新版 SnowLuma 会把 OneBot 的 `music` 段转成 `com.tencent.structmsg` 卡片；
+**旧版 QQ 客户端**收到这种卡片会显示「发送端版本过低，无法展示内容」。
+
+所以本插件**默认直接构造旧版 `com.tencent.music.lua` 卡片**（`json` 段），
+字段完整（标题/歌手/链接/封面），老客户端也能正常显示。
+
+发送顺序：旧版卡片 → `music` 段（新客户端） → 纯文字 + 链接。
