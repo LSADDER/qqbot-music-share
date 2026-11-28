@@ -35,7 +35,7 @@ AI (DSH)
 ## 安装（3 步，1 分钟）
 
 ```bash
-git clone https://github.com/lxm20050601-droid/qqbot-music-share.git
+git clone https://github.com/LSADDER/qqbot-music-share.git
 cd qqbot-music-share
 bash install.sh /root/workspace/qq-bridge
 ```
